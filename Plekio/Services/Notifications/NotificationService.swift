@@ -195,13 +195,29 @@ final class NotificationService: NotificationServiceProtocol {
 
     // MARK: - Snooze
 
+    /// Serialized, so a rebuild can't refill the queue between the room check and the add.
     func scheduleSnooze(for medicationIds: [String], names: [String], slot: Date) async {
         guard !medicationIds.isEmpty else { return }
 
-        await add(
-            [ReminderRequestFactory.snooze(medicationIds: medicationIds, names: names, slot: slot)],
-            failureMessage: "Snooze failed"
-        )
+        await serialized { [weak self] in
+            await self?.performSnooze(for: medicationIds, names: names, slot: slot)
+        }
+    }
+
+    /// A full queue gives up its furthest dose reminder: the user asked for this one,
+    /// and the next rebuild brings the other back.
+    private func performSnooze(for medicationIds: [String], names: [String], slot: Date) async {
+        let request = ReminderRequestFactory.snooze(medicationIds: medicationIds, names: names, slot: slot)
+
+        if let evicted = ReminderPlanner.evictionForSnooze(
+            identifier: request.identifier,
+            pending: await center.pendingReminders()
+        ) {
+            center.removePending(identifiers: [evicted])
+            AppLog.notifications.debug("Queue full: dropped the furthest dose reminder for a snooze")
+        }
+
+        await add([request], failureMessage: "Snooze failed")
     }
 
     // MARK: - Cancellation

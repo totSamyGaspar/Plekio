@@ -165,4 +165,86 @@ struct DoseLoggingUseCaseTests {
 
         #expect(try useCase.markTaken([taken]).undo == nil)
     }
+
+    // MARK: - Reopened doses
+
+    private let calendar = Calendar.current
+
+    /// 10 June 2030 at `hour`:`minute`.
+    private func june10(_ hour: Int, _ minute: Int = 0) -> Date {
+        calendar.date(from: DateComponents(year: 2030, month: 6, day: 10, hour: hour, minute: minute))!
+    }
+
+    private func makeUseCase(_ db: MockDatabaseService, _ notifications: MockNotificationService,
+                         now: Date) -> DoseLoggingUseCase {
+        DoseLoggingUseCase(dbService: db, notificationService: notifications, time: FixedTime(now, calendar: calendar))
+    }
+
+    @Test("Unticking a past dose of today reminds again, under the same slot")
+    func untickingPastDoseRemindsAgain() async throws {
+        let db = MockDatabaseService()
+        let notifications = MockNotificationService()
+        let slot = june10(9)
+        let taken = dose(at: slot, taken: true)
+        db.pillsToReturn = [taken]
+
+        let outcome = try makeUseCase(db, notifications, now: june10(9, 20)).toggle(taken)
+        await outcome.waitForReminders()
+
+        #expect(notifications.scheduleCallCount == 1)
+        #expect(notifications.snoozedMedicationIds == [taken.medicationId.uuidString])
+        #expect(notifications.snoozedSlot == slot)
+    }
+
+    @Test("Undoing a take or a skip of a past dose of today reminds again")
+    func revertingPastDoseRemindsAgain() async throws {
+        for skipped in [false, true] {
+            let db = MockDatabaseService()
+            let notifications = MockNotificationService()
+            let slot = june10(9)
+            let logged = dose(at: slot, taken: !skipped, skipped: skipped)
+            db.pillsToReturn = [logged]
+            let useCase = makeUseCase(db, notifications, now: june10(13))
+
+            let outcome: DoseLogOutcome
+            if skipped {
+                outcome = try useCase.revertSkipped([logged])
+            } else {
+                outcome = try useCase.revertTaken([logged])
+            }
+            await outcome.waitForReminders()
+
+            #expect(notifications.snoozedMedicationIds == [logged.medicationId.uuidString])
+            #expect(notifications.snoozedSlot == slot)
+        }
+    }
+
+    @Test("A reopened dose still ahead, or from another day, is left to the rebuild")
+    func reopenedFutureOrOtherDayDoseGetsNoExtraReminder() async throws {
+        for (slot, now) in [(june10(21), june10(9)), (june10(9), june10(9).addingTimeInterval(86_400))] {
+            let db = MockDatabaseService()
+            let notifications = MockNotificationService()
+            let taken = dose(at: slot, taken: true)
+            db.pillsToReturn = [taken]
+
+            let outcome = try makeUseCase(db, notifications, now: now).revertTaken([taken])
+            await outcome.waitForReminders()
+
+            #expect(notifications.scheduleCallCount == 1)
+            #expect(notifications.snoozedSlot == nil)
+        }
+    }
+
+    @Test("Ticking a dose never schedules a reminder for it")
+    func tickingDoseDoesNotRemind() async throws {
+        let db = MockDatabaseService()
+        let notifications = MockNotificationService()
+        let open = dose(at: june10(9))
+        db.pillsToReturn = [open]
+
+        let outcome = try makeUseCase(db, notifications, now: june10(9, 20)).toggle(open)
+        await outcome.waitForReminders()
+
+        #expect(notifications.snoozedSlot == nil)
+    }
 }
