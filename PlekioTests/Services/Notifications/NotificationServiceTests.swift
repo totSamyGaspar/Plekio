@@ -379,6 +379,24 @@ struct NotificationServiceTests {
         #expect(center.pending.filter { ReminderRequestFactory.isSnooze($0.identifier) }.count == 1)
     }
 
+    @Test("A snooze into a full queue goes in, and the furthest dose reminder makes room")
+    func snoozeIntoFullQueueDropsFurthestDose() async throws {
+        let center = FakeNotificationCenterClient()
+        let (service, defaults, suite) = makeService(center)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let slots = (0..<ReminderPlanner.pendingLimit).map { date(10, 9).addingTimeInterval(Double($0) * 3600) }
+        center.pending = slots.enumerated().map { index, slot in
+            slotRequest("dose-\(index)", ids: [UUID().uuidString], at: slot)
+        }
+
+        await service.scheduleSnooze(for: [UUID().uuidString], names: ["Ibuprofen"], slot: date(10, 9))
+
+        #expect(center.pending.count == ReminderPlanner.pendingLimit)
+        #expect(center.pending.contains { ReminderRequestFactory.isSnooze($0.identifier) })
+        #expect(!center.pending.contains { $0.identifier == "dose-\(slots.count - 1)" })
+        #expect(center.pending.contains { $0.identifier == "dose-0" })
+    }
+
     @Test("Each reminder sets the badge to the day's doses open by its time")
     func eachReminderCarriesTheOpenCountAtItsTime() async throws {
         let center = FakeNotificationCenterClient()

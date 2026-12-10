@@ -14,12 +14,17 @@ final class DoseLoggingUseCase: DoseLoggingUseCaseProtocol {
 
     private let dbService: any CourseStoring & DoseStoring
     private let notificationService: NotificationServiceProtocol
+    /// Decides whether a reopened dose is already past, and still today.
+    private let time: any TimeSource
 
     // MARK: - Init
 
-    init(dbService: any CourseStoring & DoseStoring, notificationService: NotificationServiceProtocol) {
+    init(dbService: any CourseStoring & DoseStoring,
+         notificationService: NotificationServiceProtocol,
+         time: any TimeSource = SystemTime()) {
         self.dbService = dbService
         self.notificationService = notificationService
+        self.time = time
     }
 
     // MARK: - Reading
@@ -39,7 +44,10 @@ final class DoseLoggingUseCase: DoseLoggingUseCaseProtocol {
         let nowTaken = !dose.isTaken
         return DoseLogOutcome(
             written: [dose],
-            reminderSync: syncReminders(clearingSettledAt: nowTaken ? [dose.time] : []),
+            reminderSync: syncReminders(
+                clearingSettledAt: nowTaken ? [dose.time] : [],
+                remindingAgain: nowTaken ? [] : [dose]
+            ),
             undo: nowTaken ? .revertTake([dose]) : .take([dose])
         )
     }
@@ -92,7 +100,7 @@ final class DoseLoggingUseCase: DoseLoggingUseCaseProtocol {
         // Rebuild restores the reminders the original log removed.
         return DoseLogOutcome(
             written: toRevert,
-            reminderSync: syncReminders(clearingSettledAt: []),
+            reminderSync: syncReminders(clearingSettledAt: [], remindingAgain: toRevert),
             undo: .take(toRevert)
         )
     }
@@ -108,7 +116,7 @@ final class DoseLoggingUseCase: DoseLoggingUseCaseProtocol {
 
         return DoseLogOutcome(
             written: toRevert,
-            reminderSync: syncReminders(clearingSettledAt: []),
+            reminderSync: syncReminders(clearingSettledAt: [], remindingAgain: toRevert),
             undo: .skip(toRevert)
         )
     }
@@ -132,11 +140,32 @@ final class DoseLoggingUseCase: DoseLoggingUseCaseProtocol {
 
     // MARK: - Side effects
 
-    /// Rebuilds reminders, then clears delivered banners for settled slots.
-    /// One task so the cleanup can't race the rebuild.
-    private func syncReminders(clearingSettledAt slots: [Date]) -> Task<Void, Never> {
-        Task { [notificationService, dbService] in
+    /// Rebuilds reminders, then clears delivered banners for settled slots and reminds
+    /// again about reopened doses. One task so neither can race the rebuild.
+    /// - Parameter reopened: doses just put back to pending. The rebuild only covers
+    ///   slots still ahead, so a reopened dose of today whose time has passed gets a
+    ///   one-off reminder after the snooze interval, under the same slot.
+    private func syncReminders(clearingSettledAt slots: [Date],
+                               remindingAgain reopened: [PillDose] = []) -> Task<Void, Never> {
+        let now = time.now
+        let calendar = time.calendar
+        let pastToday = reopened.filter { $0.time <= now && calendar.isDate($0.time, inSameDayAs: now) }
+
+        return Task { [notificationService, dbService] in
             await notificationService.rescheduleAll(using: dbService)
+
+            for (slot, group) in Dictionary(grouping: pastToday, by: \.time) {
+                // Re-read: only doses still open by now are reminded about.
+                let ids = Set(group.map(\.medicationId))
+                let open = Self.scheduled(in: dbService, at: slot)
+                    .filter { ids.contains($0.medicationId) && $0.status == .pending }
+                guard !open.isEmpty else { continue }
+                await notificationService.scheduleSnooze(
+                    for: open.map(\.medicationId.uuidString),
+                    names: open.map { MealTiming.label($0.name, $0.mealTiming) },
+                    slot: slot
+                )
+            }
 
             for slot in slots {
                 // Re-read after the write: only settled medications' banners may be cleared.

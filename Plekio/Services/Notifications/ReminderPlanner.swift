@@ -18,6 +18,9 @@ enum ReminderPlanner {
     /// (up to four), the refill reminder and snoozes need headroom. `nonisolated`: used as a default argument.
     nonisolated static let maxScheduled = 55
 
+    /// iOS keeps at most this many pending requests per app.
+    nonisolated static let pendingLimit = 64
+
     /// Hard stop for the day walk, so a rare frequency or corrupt end date cannot spin.
     nonisolated static let maxHorizonDays = 365
 
@@ -238,6 +241,26 @@ enum ReminderPlanner {
             }
             return stillOpen ? reminder.identifier : nil
         })
+    }
+
+    /// The dose reminder to drop so a snooze fits under `pendingLimit`: the furthest one,
+    /// which the next rebuild brings back. Nil when there is room, when the snooze replaces
+    /// a request of the same id, or when no dose reminder is left to give way.
+    static func evictionForSnooze(
+        identifier: String,
+        pending: [ReminderSnapshot],
+        limit: Int = pendingLimit
+    ) -> String? {
+        let others = pending.filter { $0.identifier != identifier }
+        guard others.count >= limit else { return nil }
+
+        return others
+            .filter { !isSnooze($0) && !$0.medicationIds.isEmpty && $0.slotTime != nil }
+            .max { ($0.slotTime ?? 0) < ($1.slotTime ?? 0) }?.identifier
+    }
+
+    private static func isSnooze(_ reminder: ReminderSnapshot) -> Bool {
+        ReminderRequestFactory.isSnooze(reminder.identifier)
     }
 
     // MARK: - Delivered Cleanup

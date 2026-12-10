@@ -21,7 +21,8 @@ protocol NotificationServiceProtocol {
 
     func scheduleNotifications(activeCourses: [TreatmentCourse]) async
     func cancelNotifications(for medicationId: UUID) async
-    /// Reminds again about the doses of `slot` after the snooze interval.
+    /// Reminds again about the doses of `slot` after the snooze interval; also used when
+    /// a past dose of today is reopened. Makes room in a full queue by dropping the furthest dose reminder.
     func scheduleSnooze(for medicationIds: [String], names: [String], slot: Date) async
 
     /// Arms one repeating request per time (minutes past midnight), replacing all previous times.

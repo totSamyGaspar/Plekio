@@ -106,7 +106,7 @@ final class AppDependencies {
         self.errorPresenter = errorPresenter
         self.storeURL = storeURL
 
-        doseLogging = DoseLoggingUseCase(dbService: database, notificationService: notifications)
+        doseLogging = DoseLoggingUseCase(dbService: database, notificationService: notifications, time: time)
         doseUndo = DoseUndoCenter(doseLogging: doseLogging, errors: errorPresenter, time: time)
         doseSheetActions = DoseSheetActions(doseLogging: doseLogging, notifications: notifications, undo: doseUndo, errors: errorPresenter)
         dailyReminderArming = DailyReminderArming(notifications: notifications)

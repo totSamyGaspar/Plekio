@@ -190,4 +190,41 @@ struct ReminderPlannerTests {
 
         #expect(toRemove.isEmpty)
     }
+
+    // MARK: - Making room for a snooze
+
+    /// A queue of `count` dose reminders, one an hour from `start`.
+    private func fullQueue(_ count: Int, from start: Date) -> [ReminderSnapshot] {
+        (0..<count).map { hour in
+            snapshot("dose-\(hour)", ids: [UUID()], slot: start.addingTimeInterval(Double(hour) * 3600))
+        }
+    }
+
+    @Test("A snooze with room left in the queue drops nothing")
+    func snoozeWithRoomEvictsNothing() {
+        let pending = fullQueue(ReminderPlanner.pendingLimit - 1, from: Date())
+
+        #expect(ReminderPlanner.evictionForSnooze(identifier: "SNOOZE_new", pending: pending) == nil)
+    }
+
+    @Test("A full queue gives up its furthest dose reminder, never a snooze or a daily reminder")
+    func fullQueueEvictsFurthestDose() {
+        let start = Date()
+        var pending = fullQueue(ReminderPlanner.pendingLimit - 2, from: start)
+        // Further out than any dose, but not dose reminders: they must stay.
+        pending.append(snapshot("SNOOZE_old", ids: [UUID()], slot: start.addingTimeInterval(1_000_000)))
+        pending.append(snapshot("daily-diary", ids: [], slot: nil))
+
+        let evicted = ReminderPlanner.evictionForSnooze(identifier: "SNOOZE_new", pending: pending)
+
+        #expect(evicted == "dose-\(ReminderPlanner.pendingLimit - 3)")
+    }
+
+    @Test("Re-snoozing the same slot replaces its request, so a full queue drops nothing")
+    func resnoozeInFullQueueEvictsNothing() {
+        var pending = fullQueue(ReminderPlanner.pendingLimit - 1, from: Date())
+        pending.append(snapshot("SNOOZE_same", ids: [UUID()], slot: Date()))
+
+        #expect(ReminderPlanner.evictionForSnooze(identifier: "SNOOZE_same", pending: pending) == nil)
+    }
 }
