@@ -22,13 +22,15 @@ struct NotificationServiceTests {
         calendar.date(from: DateComponents(year: 2030, month: 6, day: day, hour: hour, minute: minute))!
     }
 
-    /// Service over the fake centre with isolated settings; clock pinned to 10 June 2030, 08:00 by default.
+    /// Service over the fake centre with isolated settings, repeats off; clock pinned to 10 June 2030, 08:00 by default.
     private func makeService(
         _ center: FakeNotificationCenterClient,
         now: Date? = nil
     ) -> (NotificationService, UserDefaults, String) {
         let suite = "PlekioTests.NotificationService.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
+        // Repeats have their own suite (RepeatReminderTests); here the queue is the dose reminders alone.
+        defaults.set(false, forKey: SettingsKey.repeatReminderEnabled)
         let service = NotificationService(
             center: center,
             settings: SettingsStore(defaults: defaults),

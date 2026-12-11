@@ -72,27 +72,9 @@ enum ReminderPlanner {
     ) -> Schedule {
 
         let today = LocalDay(now, in: calendar)
-        let todayStart = calendar.startOfDay(for: now)
-
-        let plans: [MedicationPlan] = activeCourses.flatMap { course in
-            course.medications.compactMap { med -> MedicationPlan? in
-                // Guard against zero frequency from migrated or imported data.
-                guard med.frequencyDays > 0 else { return nil }
-
-                return MedicationPlan(
-                    courseName: course.name,
-                    medication: med,
-                    // From today on, the course's and medication's own fields are in force:
-                    // revisions only describe days before an edit.
-                    startDay: med.startDay.map { max(course.startDay, $0) } ?? course.startDay,
-                    endDay: course.endDay,
-                    frequencyDays: med.frequencyDays,
-                    minutesOfDay: med.minutesOfDay,
-                    // Skipped counts as settled, or the rebuild would bring it back.
-                    settledSlots: DoseSchedule.settledSlots(of: med, from: todayStart, calendar: calendar)
-                )
-            }
-        }
+        let plans = medicationPlans(
+            activeCourses, settledFrom: calendar.startOfDay(for: now), calendar: calendar
+        )
 
         guard !plans.isEmpty else { return Schedule(map: [:], isCutShort: false) }
 
@@ -105,25 +87,7 @@ enum ReminderPlanner {
             // Every course is over; nothing further out can match.
             if plans.allSatisfy({ $0.endDay < day }) { break }
 
-            var slotsForDay: [Date: [(courseName: String, medication: MedicationItem)]] = [:]
-
-            for plan in plans {
-                // Same DoseSchedule rule as the on-screen day list.
-                guard DoseSchedule.isDoseDay(
-                    day, start: plan.startDay, end: plan.endDay, frequencyDays: plan.frequencyDays
-                ) else { continue }
-
-                for minuteOfDay in plan.minutesOfDay {
-                    guard let triggerDate = LocalSlot(day: day, minuteOfDay: minuteOfDay).date(in: calendar),
-                          triggerDate > now else { continue }
-
-                    guard !plan.settledSlots.contains(LocalSlot(triggerDate, in: calendar)) else { continue }
-
-                    slotsForDay[triggerDate, default: []].append(
-                        (courseName: plan.courseName, medication: plan.medication)
-                    )
-                }
-            }
+            let slotsForDay = openSlots(of: plans, on: day, calendar: calendar).filter { $0.key > now }
 
             guard !slotsForDay.isEmpty else { continue }
 
@@ -140,6 +104,124 @@ enum ReminderPlanner {
         }
 
         return Schedule(map: scheduleMap, isCutShort: false)
+    }
+
+    /// Every medication flattened once. Skipped counts as settled, or a rebuild would bring it back.
+    private static func medicationPlans(
+        _ activeCourses: [TreatmentCourse],
+        settledFrom: Date,
+        calendar: Calendar
+    ) -> [MedicationPlan] {
+        activeCourses.flatMap { course in
+            course.medications.compactMap { med -> MedicationPlan? in
+                // Guard against zero frequency from migrated or imported data.
+                guard med.frequencyDays > 0 else { return nil }
+
+                return MedicationPlan(
+                    courseName: course.name,
+                    medication: med,
+                    // From today on, the course's and medication's own fields are in force:
+                    // revisions only describe days before an edit.
+                    startDay: med.startDay.map { max(course.startDay, $0) } ?? course.startDay,
+                    endDay: course.endDay,
+                    frequencyDays: med.frequencyDays,
+                    minutesOfDay: med.minutesOfDay,
+                    settledSlots: DoseSchedule.settledSlots(of: med, from: settledFrom, calendar: calendar)
+                )
+            }
+        }
+    }
+
+    /// Open (neither taken nor skipped) slots of `day`, medications sharing a time grouped.
+    private static func openSlots(
+        of plans: [MedicationPlan],
+        on day: LocalDay,
+        calendar: Calendar
+    ) -> [Date: [(courseName: String, medication: MedicationItem)]] {
+        var slots: [Date: [(courseName: String, medication: MedicationItem)]] = [:]
+
+        for plan in plans {
+            // Same DoseSchedule rule as the on-screen day list.
+            guard DoseSchedule.isDoseDay(
+                day, start: plan.startDay, end: plan.endDay, frequencyDays: plan.frequencyDays
+            ) else { continue }
+
+            for minuteOfDay in plan.minutesOfDay {
+                guard let slot = LocalSlot(day: day, minuteOfDay: minuteOfDay).date(in: calendar),
+                      !plan.settledSlots.contains(LocalSlot(slot, in: calendar)) else { continue }
+
+                slots[slot, default: []].append((courseName: plan.courseName, medication: plan.medication))
+            }
+        }
+        return slots
+    }
+
+    // MARK: - Repeats
+
+    /// How long after the dose's time the repeat fires.
+    nonisolated static let repeatInterval: TimeInterval = 10 * 60
+
+    /// Repeats are planned only this far ahead: each costs a queue place a whole
+    /// day of dose reminders could use, and every rebuild plans them again.
+    nonisolated static let repeatWindow: TimeInterval = 24 * 60 * 60
+
+    /// Never more than this many repeats, so a dense schedule keeps its dose reminders.
+    nonisolated static let maxRepeats = 12
+
+    /// One repeat per open slot whose dose time is within `repeatWindow` and whose repeat
+    /// is still ahead, keyed by the slot. A slot passed less than `repeatInterval` ago
+    /// counts: its reminder fired, its repeat has not. Slots with a snooze in the queue
+    /// are left out, so the snooze is the only reminder that comes.
+    static func buildRepeats(
+        activeCourses: [TreatmentCourse],
+        snoozes: [ReminderSnapshot] = [],
+        now: Date,
+        calendar: Calendar,
+        interval: TimeInterval = repeatInterval,
+        window: TimeInterval = repeatWindow,
+        limit: Int = maxRepeats
+    ) -> [Date: [(courseName: String, medication: MedicationItem)]] {
+        let today = LocalDay(now, in: calendar)
+        // From yesterday: a slot just before midnight still repeats after it.
+        let plans = medicationPlans(
+            activeCourses,
+            settledFrom: today.adding(days: -1).start(in: calendar),
+            calendar: calendar
+        )
+        guard !plans.isEmpty else { return [:] }
+
+        let windowEnd = now.addingTimeInterval(window)
+        var repeats: [Date: [(courseName: String, medication: MedicationItem)]] = [:]
+
+        for dayOffset in -1...Int((window / 86_400).rounded(.up)) {
+            for (slot, meds) in openSlots(of: plans, on: today.adding(days: dayOffset), calendar: calendar)
+            where slot.addingTimeInterval(interval) > now && slot <= windowEnd {
+                let unsnoozed = meds.filter { entry in
+                    !snoozes.contains { $0.covers(slot: slot) && $0.medicationIds.contains(entry.medication.id.uuidString) }
+                }
+                if !unsnoozed.isEmpty { repeats[slot] = unsnoozed }
+            }
+        }
+
+        // Soonest first: a later rebuild plans the rest.
+        guard repeats.count > limit else { return repeats }
+        let kept = Set(repeats.keys.sorted().prefix(limit))
+        return repeats.filter { kept.contains($0.key) }
+    }
+
+    /// Pending repeats a new snooze of `slot` replaces: one reminder at a time per dose.
+    static func repeatsReplacedBySnooze(
+        medicationIds: [String],
+        slot: Date,
+        pending: [ReminderSnapshot]
+    ) -> [String] {
+        pending.compactMap { reminder in
+            guard ReminderRequestFactory.isRepeat(reminder.identifier),
+                  reminder.covers(slot: slot),
+                  !Set(reminder.medicationIds).isDisjoint(with: medicationIds)
+            else { return nil }
+            return reminder.identifier
+        }
     }
 
     // MARK: - Cancellation
