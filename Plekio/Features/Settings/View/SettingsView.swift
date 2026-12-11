@@ -64,6 +64,7 @@ struct SettingsView: View {
                         ForEach(DailyReminder.allCases) { reminder in
                             DailyReminderRows(reminder)
                         }
+                        RepeatReminderRows()
                         RefillReminderRows()
                     }
                     .listRowBackground(Color.appSurface)

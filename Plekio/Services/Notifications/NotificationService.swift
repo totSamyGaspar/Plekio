@@ -85,8 +85,8 @@ final class NotificationService: NotificationServiceProtocol {
             guard let self else { return }
             let allCourses = dbService.fetchAllCourses()
             let courses = allCourses.filter { $0.isActive(on: self.time.now, calendar: self.time.calendar) }
-            await self.clearForRebuild(courses: allCourses)
-            await self.scheduleNotifications(activeCourses: courses)
+            let keptSnoozes = await self.clearForRebuild(courses: allCourses)
+            await self.scheduleDoseReminders(activeCourses: courses, snoozes: keptSnoozes)
             await self.scheduleRefillReminder(activeCourses: courses)
             // Every dose write, course change and app activation ends up here.
             await self.center.setBadgeCount(
@@ -109,7 +109,9 @@ final class NotificationService: NotificationServiceProtocol {
 
     /// Clears the queue except snoozes whose doses are still open: the user was
     /// promised those. Snoozes of doses logged since are dropped with the rest.
-    private func clearForRebuild(courses: [TreatmentCourse]) async {
+    /// - Returns: the snoozes kept, so repeats of their slots are not planned on top.
+    @discardableResult
+    private func clearForRebuild(courses: [TreatmentCourse]) async -> [ReminderSnapshot] {
         let pending = await center.pendingReminders()
         let keep = ReminderPlanner.snoozesToKeep(pending: pending, courses: courses, calendar: time.calendar)
 
@@ -118,6 +120,7 @@ final class NotificationService: NotificationServiceProtocol {
         _ = await center.pendingReminders()
 
         await restoreDailyRemindersIfEnabled()
+        return pending.filter { keep.contains($0.identifier) }
     }
 
     func removeAllPending() async {
@@ -130,16 +133,26 @@ final class NotificationService: NotificationServiceProtocol {
     // MARK: - Scheduling
 
     func scheduleNotifications(activeCourses: [TreatmentCourse]) async {
+        await scheduleDoseReminders(activeCourses: activeCourses, snoozes: [])
+    }
+
+    /// Dose reminders and, when switched on, their repeats. Repeats come out of the
+    /// dose budget, so the queue reaches fewer days ahead rather than past the iOS limit.
+    private func scheduleDoseReminders(activeCourses: [TreatmentCourse], snoozes: [ReminderSnapshot]) async {
         let calendar = time.calendar
+        let repeats = settings.isRepeatReminderEnabled
+            ? ReminderPlanner.buildRepeats(activeCourses: activeCourses, snoozes: snoozes, now: time.now, calendar: calendar)
+            : [:]
+        let slotBudget = ReminderPlanner.maxScheduled - repeats.count
         let schedule = ReminderPlanner.buildSchedule(
-            activeCourses: activeCourses, now: time.now, calendar: calendar
+            activeCourses: activeCourses, now: time.now, calendar: calendar, slotBudget: slotBudget
         )
         let scheduleMap = schedule.map
 
         // Soonest first, so the iOS limit drops the furthest reminders.
         let sortedEntries = scheduleMap.sorted { $0.key < $1.key }
 
-        let scheduled = sortedEntries.prefix(ReminderPlanner.maxScheduled)
+        let scheduled = sortedEntries.prefix(slotBudget)
         // Each reminder sets the icon to what will be open when it fires.
         let badges = DoseBadge.counts(at: scheduled.map(\.key), courses: activeCourses, calendar: calendar)
 
@@ -170,8 +183,18 @@ final class NotificationService: NotificationServiceProtocol {
             AppLog.notifications.debug("Reminders cover the next \(days) day(s)")
         }
 
-        await add(requests, failureMessage: "Failed to schedule")
-        AppLog.notifications.debug("Grouped and scheduled notifications: \(requests.count)")
+        let repeatRequests = repeats.map { slot, medsAtTime in
+            ReminderRequestFactory.repeatReminder(
+                medicationIds: medsAtTime.map { $0.medication.id.uuidString },
+                medicationNames: medsAtTime.map { MealTiming.label($0.medication.name, $0.medication.mealTiming) },
+                slot: slot,
+                fireDate: slot.addingTimeInterval(ReminderPlanner.repeatInterval),
+                calendar: calendar
+            )
+        }
+
+        await add(requests + repeatRequests, failureMessage: "Failed to schedule")
+        AppLog.notifications.debug("Scheduled dose reminders: \(requests.count), repeats: \(repeatRequests.count)")
     }
 
     // MARK: - Refill
@@ -208,10 +231,17 @@ final class NotificationService: NotificationServiceProtocol {
     /// and the next rebuild brings the other back.
     private func performSnooze(for medicationIds: [String], names: [String], slot: Date) async {
         let request = ReminderRequestFactory.snooze(medicationIds: medicationIds, names: names, slot: slot)
+        let pending = await center.pendingReminders()
+
+        // The snooze takes over: a repeat of the same dose would fire before it.
+        let replacedRepeats = ReminderPlanner.repeatsReplacedBySnooze(
+            medicationIds: medicationIds, slot: slot, pending: pending
+        )
+        center.removePending(identifiers: replacedRepeats)
 
         if let evicted = ReminderPlanner.evictionForSnooze(
             identifier: request.identifier,
-            pending: await center.pendingReminders()
+            pending: pending.filter { !replacedRepeats.contains($0.identifier) }
         ) {
             center.removePending(identifiers: [evicted])
             AppLog.notifications.debug("Queue full: dropped the furthest dose reminder for a snooze")

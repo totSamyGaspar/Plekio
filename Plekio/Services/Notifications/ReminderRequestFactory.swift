@@ -103,6 +103,38 @@ enum ReminderRequestFactory {
         )
     }
 
+    // MARK: - Repeat
+
+    private static let repeatPrefix = "REPEAT_"
+
+    /// One id per slot and group, so a rebuild's repeat replaces its own earlier copy.
+    static func repeatIdentifier(for medicationIds: [String], slot: Date) -> String {
+        repeatPrefix + "\(Int(slot.timeIntervalSince1970))_" + medicationIds.sorted().joined(separator: "_")
+    }
+
+    static func isRepeat(_ identifier: String) -> Bool {
+        identifier.hasPrefix(repeatPrefix)
+    }
+
+    /// The reminder again at `fireDate`, carrying the dose's own `slot`, so Take / Skip /
+    /// tap act on that dose. Leaves the icon badge alone, as a snooze does.
+    static func repeatReminder(
+        medicationIds: [String],
+        medicationNames: [String],
+        slot: Date,
+        fireDate: Date,
+        calendar: Calendar
+    ) -> UNNotificationRequest {
+        let components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: fireDate)
+        return doseReminder(
+            identifier: repeatIdentifier(for: medicationIds, slot: slot),
+            medicationIds: medicationIds,
+            medicationNames: medicationNames,
+            triggerDate: slot,
+            trigger: UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
+        )
+    }
+
     // MARK: - Refill Reminder
 
     /// No category: a tap just opens Today, where the low-stock card has the refill button.

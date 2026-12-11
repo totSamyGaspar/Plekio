@@ -19,6 +19,7 @@ nonisolated enum SettingsKey {
     static let userProfile = "userProfile"
     static let refillReminderEnabled = "refillReminderEnabled"
     static let refillReminderMinuteOfDay = "refillReminderMinuteOfDay"
+    static let repeatReminderEnabled = "repeatReminderEnabled"
     static let reviewActiveDays = "reviewActiveDays"
     static let reviewLastActiveDay = "reviewLastActiveDay"
     static let reviewRequestedVersion = "reviewRequestedVersion"
@@ -79,6 +80,13 @@ final class SettingsStore {
             return RefillReminder.defaultMinuteOfDay
         }
         return MinuteOfDay.clamp(stored)
+    }
+
+    // MARK: - Repeat reminder
+
+    /// On unless switched off: one more reminder when a dose isn't logged soon after its time.
+    var isRepeatReminderEnabled: Bool {
+        defaults.object(forKey: SettingsKey.repeatReminderEnabled) as? Bool ?? true
     }
 
     // MARK: - Daily reminders
